@@ -1,0 +1,18 @@
+# from the project folder shown in the canvas
+npm i -g .
+pushnow login --token <TOKEN> --api https://api.deployly.app
+pushnow whoami
+
+pushnow init
+pushnow deploy              # reads dist from pushnow.json
+pushnow deploy --dry-run
+pushnow deploy --dist build
+
+pushnow deploys ls
+pushnow deploys get <id>
+pushnow logs <id>
+
+pushnow alias <deploy-id> <name>
+pushnow alias rm <name>
+
+pushnow rollback <deploy-id> --alias <name>

@@ -1,0 +1,461 @@
+#!/usr/bin/env -S node --no-warnings
+
+// ─────────────────────────────────────────────────────────────────────────────
+// pushnow: Deployly.app CLI (Node.js/TypeScript)
+// Commands implemented (MVP):
+//   login, whoami, init, deploy, deploys ls|get, logs, alias add|rm, rollback
+//   plus a tiny deterministic petname generator for preview hosts
+//
+// Build: Node >= 18, pnpm|npm, tsup for bundling
+// Publish: npm publish --access public
+// ─────────────────────────────────────────────────────────────────────────────
+
+// FILE: package.json
+/*
+{
+  "name": "pushnow",
+  "version": "0.1.0",
+  "description": "Deployly.app CLI for static site deployments",
+  "bin": {
+    "pushnow": "dist/index.js"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --minify --clean",
+    "dev": "tsx src/index.ts",
+    "lint": "eslint .",
+    "prepare": "npm run build"
+  },
+  "engines": { "node": ">=18.18" },
+  "dependencies": {
+    "@iarna/toml": "^2.2.5",
+    "chalk": "^5.3.0",
+    "commander": "^12.1.0",
+    "conf": "^12.0.0",
+    "fast-glob": "^3.3.2",
+    "ignore": "^5.3.2",
+    "mime-types": "^2.1.35",
+    "ora": "^8.0.1",
+    "p-limit": "^5.0.0",
+    "undici": "^6.19.8",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "eslint": "^9.13.0",
+    "tsx": "^4.7.1",
+    "tsup": "^8.1.0",
+    "typescript": "^5.6.3"
+  }
+}
+*/
+
+// FILE: tsconfig.json
+/*
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "resolveJsonModule": true,
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"]
+}
+*/
+
+// FILE: src/types.ts
+/*
+export type DeployOpenResponse = {
+  id: string;
+  projectId: string;
+  missing_hashes: string[];
+  preview_url?: string;
+};
+
+export type PresignResponse = {
+  url: string;
+  headers?: Record<string, string>;
+};
+
+export type WhoAmI = { user: { id: string; email: string; name?: string } };
+*/
+
+// FILE: src/config.ts
+/*
+import Conf from 'conf';
+
+export type PushnowConfig = { api_url: string; token: string };
+
+const schema = { api_url: { type: 'string' }, token: { type: 'string' } } as const;
+
+export const store = new Conf<PushnowConfig>({
+  projectName: 'pushnow',
+  schema: schema as any,
+});
+
+export function setLogin(api_url: string, token: string) {
+  store.set({ api_url, token });
+}
+
+export function requireAuth(): PushnowConfig {
+  const api_url = store.get('api_url');
+  const token = store.get('token');
+  if (!api_url || !token) throw new Error('Not logged in. Run `pushnow login --token <TOKEN> --api <URL>`');
+  return { api_url, token };
+}
+*/
+
+// FILE: src/api.ts
+/*
+import { request } from 'undici';
+import { requireAuth } from './config.js';
+
+export async function apiGet<T>(path: string): Promise<T> {
+  const { api_url, token } = requireAuth();
+  const { body, statusCode } = await request(api_url + path, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (statusCode >= 400) throw new Error(`GET ${path} failed with ${statusCode}`);
+  return (await body.json()) as T;
+}
+
+export async function apiPost<T>(path: string, json: any): Promise<T> {
+  const { api_url, token } = requireAuth();
+  const { body, statusCode } = await request(api_url + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(json),
+  });
+  if (statusCode >= 400) {
+    const text = await body.text();
+    throw new Error(`POST ${path} failed: ${statusCode} ${text}`);
+  }
+  return (await body.json()) as T;
+}
+
+export async function apiDelete<T>(path: string): Promise<T> {
+  const { api_url, token } = requireAuth();
+  const { body, statusCode } = await request(api_url + path, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (statusCode >= 400) throw new Error(`DELETE ${path} failed with ${statusCode}`);
+  return (await body.json()) as T;
+}
+*/
+
+// FILE: src/ignore.ts
+/*
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import ignore from 'ignore';
+
+export async function loadIgnore(distDir: string) {
+  const ig = ignore();
+  const candidates = [path.join(process.cwd(), '.pushnowignore')];
+  for (const file of candidates) {
+    try {
+      const content = await fs.readFile(file, 'utf8');
+      ig.add(content.split(/\r?\n/));
+    } catch {}
+  }
+  return ig;
+}
+*/
+
+// FILE: src/petname.ts
+/*
+const left = ['brisk','calm','clever','daring','eager','gentle','lucid','mighty','nimble','proud','quiet','rapid','sunny','witty'];
+const right = ['otter','lynx','panda','kiwi','eagle','orca','yak','mole','fox','seal','tiger','yak','bat','tern'];
+
+export function petname(seed: string): string {
+  // Stable-ish hash → adjective-animal-N suffix
+  let h = 2166136261;
+  for (const ch of seed) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  const a = left[Math.abs(h) % left.length];
+  const b = right[Math.abs((h >>> 8)) % right.length];
+  const n = Math.abs((h >>> 16) % 97) + 1;
+  return `${a}-${b}-${n}`;
+}
+*/
+
+// FILE: src/files.ts
+/*
+import fg from 'fast-glob';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { loadIgnore } from './ignore.js';
+
+export type FileEntry = { rel: string; abs: string; size: number; sha256: string };
+
+export async function collectFiles(distDir: string): Promise<FileEntry[]> {
+  const ig = await loadIgnore(distDir);
+  const entries = await fg(['**/*'], { cwd: distDir, dot: false, onlyFiles: true, followSymbolicLinks: false });
+  const items: FileEntry[] = [];
+  for (const rel of entries) {
+    if (ig.ignores(rel)) continue;
+    const abs = path.join(distDir, rel);
+    const buf = await fs.readFile(abs);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    items.push({ rel, abs, size: buf.length, sha256 });
+  }
+  return items;
+}
+*/
+
+// FILE: src/deploy.ts
+/*
+import { apiGet, apiPost } from './api.js';
+import { collectFiles } from './files.js';
+import { mimeLookup } from './mime.js';
+import { request } from 'undici';
+import pLimit from 'p-limit';
+
+export async function deploy(distDir: string, dryRun = false) {
+  const files = await collectFiles(distDir);
+  if (files.length === 0) throw new Error(`No files found in ${distDir}`);
+
+  const manifest = files.map(f => ({ path: f.rel, sha256: f.sha256, size: f.size, contentType: mimeLookup(f.rel) }));
+
+  if (dryRun) {
+    return { dryRun: true, files: manifest.length };
+  }
+
+  const open = await apiPost<{ id: string; missing_hashes: string[]; preview_url?: string }>(`/v1/deploys`, { manifest });
+
+  const need = new Set(open.missing_hashes);
+  const toUpload = files.filter(f => need.has(f.sha256));
+
+  const limit = pLimit(8);
+  await Promise.all(
+    toUpload.map(f => limit(async () => {
+      const presign = await apiPost<{ url: string; headers?: Record<string,string> }>(`/v1/uploads/presign`, {
+        sha256: f.sha256,
+        size: f.size,
+        contentType: mimeLookup(f.rel),
+      });
+      const data = await fs.readFile(f.abs);
+      const { statusCode } = await request(presign.url, { method: 'PUT', body: data, headers: presign.headers });
+      if (statusCode >= 400) throw new Error(`Upload failed for ${f.rel}: ${statusCode}`);
+    }))
+  );
+
+  const final = await apiPost<{ id: string; preview_url: string }>(`/v1/deploys/${open.id}/finalize`, {});
+  return final;
+}
+*/
+
+// FILE: src/mime.ts
+/*
+import { lookup } from 'mime-types';
+export function mimeLookup(p: string) { return lookup(p) || 'application/octet-stream'; }
+*/
+
+// FILE: src/init.ts
+/*
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import fg from 'fast-glob';
+
+export async function initProject() {
+  const cwd = process.cwd();
+  const candidates = ['dist', 'build', '.next/out', '.next', 'public'];
+  const found = (await fg(candidates.filter(Boolean), { onlyDirectories: true, cwd })).shift() || 'dist';
+  const cfg = { dist: found };
+  const file = path.join(cwd, 'pushnow.json');
+  await fs.writeFile(file, JSON.stringify(cfg, null, 2));
+  return { file, dist: found };
+}
+*/
+
+// FILE: src/cli-util.ts
+/*
+import ora from 'ora';
+export function withSpinner<T>(text: string, fn: () => Promise<T>): Promise<T> {
+  const spinner = ora(text).start();
+  return fn()
+    .then((v) => { spinner.succeed(); return v; })
+    .catch((e) => { spinner.fail(); throw e; });
+}
+*/
+
+// FILE: src/index.ts
+/*
+#!/usr/bin/env node
+import { Command } from 'commander';
+import chalk from 'chalk';
+import { setLogin, store } from './config.js';
+import { apiGet, apiPost, apiDelete } from './api.js';
+import { initProject } from './init.js';
+import { deploy } from './deploy.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { withSpinner } from './cli-util.js';
+import { petname } from './petname.js';
+
+const program = new Command();
+program
+  .name('pushnow')
+  .description('Deployly.app CLI')
+  .version('0.1.0');
+
+program
+  .command('login')
+  .description('Login with token and API URL')
+  .requiredOption('--token <token>')
+  .requiredOption('--api <url>')
+  .action((opts) => {
+    setLogin(opts.api, opts.token);
+    console.log('Saved to config:', store.path);
+  });
+
+program
+  .command('whoami')
+  .description('Show current user')
+  .action(async () => {
+    const me = await apiGet('/v1/whoami');
+    console.log(chalk.green(JSON.stringify(me, null, 2)));
+  });
+
+program
+  .command('init')
+  .description('Create pushnow.json and detect dist dir')
+  .action(async () => {
+    const res = await initProject();
+    console.log(chalk.green(`Created ${res.file} (dist: ${res.dist})`));
+  });
+
+program
+  .command('deploy')
+  .description('Deploy static site from dist')
+  .option('--dist <dir>')
+  .option('--dry-run')
+  .action(async (opts) => {
+    const file = path.join(process.cwd(), 'pushnow.json');
+    let cfg: any = { dist: opts.dist };
+    try { if (!cfg.dist) cfg = JSON.parse(await fs.readFile(file, 'utf8')); } catch {}
+    const dir = opts.dist || cfg.dist || 'dist';
+
+    const result = await withSpinner('Deploying…', async () => deploy(dir, !!opts.dryRun));
+    if ((result as any).dryRun) {
+      console.log(chalk.yellow(`Dry run complete. Files scanned: ${(result as any).files}`));
+    } else {
+      console.log(chalk.green(`Preview: ${(result as any).preview_url}`));
+    }
+  });
+
+const deploys = program.command('deploys').description('Manage deploys');
+
+deploys.command('ls').action(async () => {
+  const list = await apiGet('/v1/deploys');
+  console.table(list);
+});
+
+deploys.command('get').argument('<id>').action(async (id) => {
+  const one = await apiGet(`/v1/deploys/${id}`);
+  console.log(JSON.stringify(one, null, 2));
+});
+
+program
+  .command('logs')
+  .argument('<id>')
+  .description('Show client-side logs (MVP)')
+  .action(async (id) => {
+    // For MVP this could read from a local .pushnow/logs/<id>.log if you write during deploy
+    console.log(chalk.gray(`No remote logs yet. (deploy: ${id})`));
+  });
+
+const alias = program.command('alias').description('Manage aliases');
+
+alias
+  .argument('<deploy-id>')
+  .argument('<name>')
+  .description('Bind name → https://<name>.deployly.app')
+  .action(async (deployId, name) => {
+    const res = await apiPost(`/v1/aliases`, { deployId, name });
+    console.log(chalk.green(JSON.stringify(res, null, 2)));
+  });
+
+alias
+  .command('rm')
+  .argument('<name>')
+  .action(async (name) => {
+    const res = await apiDelete(`/v1/aliases/${encodeURIComponent(name)}`);
+    console.log(chalk.green(JSON.stringify(res, null, 2)));
+  });
+
+program
+  .command('rollback')
+  .argument('<deploy-id>')
+  .option('--alias <name>', 'Alias to repoint')
+  .action(async (deployId, opts) => {
+    const res = await apiPost(`/v1/rollbacks`, { deployId, alias: opts.alias });
+    console.log(chalk.green(JSON.stringify(res, null, 2)));
+  });
+
+program
+  .command('petname')
+  .argument('<seed>')
+  .action((seed) => console.log(petname(seed)));
+
+program.parseAsync();
+*/
+
+// FILE: .gitignore (suggested)
+/*
+dist
+node_modules
+.pushnow/*
+*/
+
+// FILE: README.md (excerpt)
+/*
+# pushnow (Node.js)
+
+```bash
+# Install from local folder for testing
+npm i -g .
+
+# Configure
+pushnow login --token <TOKEN> --api https://api.deployly.app
+pushnow whoami
+
+# Initialize in your project
+pushnow init         # creates pushnow.json with detected dist
+
+# Deploy
+pushnow deploy               # uses dist from pushnow.json
+pushnow deploy --dry-run
+pushnow deploy --dist build
+
+# Manage
+pushnow deploys ls
+pushnow deploys get <id>
+pushnow logs <id>
+
+# Aliases
+pushnow alias <deploy-id> <name>
+pushnow alias rm <name>
+
+# Rollback
+pushnow rollback <deploy-id> --alias <name>
+```
+
+## Notes
+- Uses SHA256 content-addressed uploads; POST /v1/deploys → `missing_hashes` → presign + PUT to S3 → finalize.
+- Honors `.pushnowignore` patterns.
+- Deterministic petnames for preview URLs.
+- Replace API shapes if your server differs.
+*/

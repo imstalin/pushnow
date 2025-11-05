@@ -1,0 +1,5 @@
+Update package.json name/version if needed.
+
+Build: npm run build (runs automatically on npm publish via prepare).
+
+npm publish --access public

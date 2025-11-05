@@ -1,0 +1,16 @@
+# Example .pushnowignore file
+# Add patterns for files you want to exclude from deployment
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Source maps (optional)
+# *.map
+
+# Documentation (optional)
+# *.md
+
